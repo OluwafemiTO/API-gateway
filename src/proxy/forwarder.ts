@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { Agent, type Dispatcher } from "undici";
 import type { Env } from "../config/env.js";
 import type { RouteRule } from "../config/route-rules.schema.js";
+import { resolveTimeouts } from "../config/timeouts.js";
 import { ErrorCode } from "../errors/error-codes.js";
 import { GatewayError } from "../errors/gateway-error.js";
 import { declaredLength, limitBody } from "./body-limit.js";
@@ -46,6 +47,9 @@ function tooLarge(limit: number): GatewayError {
  * Streaming (NFR-1): the request body goes in as a stream and the response
  * body comes out as a Readable. Neither is ever held fully in memory.
  *
+ * Timeouts: connect, headers and idle-body timeouts are enforced by undici.
+ * An optional total timeout caps the whole exchange and is enforced here.
+ *
  * Body limit: a declared Content-Length over the limit is rejected before the
  * downstream is contacted. Undeclared (chunked) bodies are counted as they
  * stream and the upstream request is aborted when the limit is crossed.
@@ -58,12 +62,12 @@ function tooLarge(limit: number): GatewayError {
  * upstream request is aborted so the downstream stops working for nobody.
  */
 export function createForwarder(env: Env): Forwarder {
+  const timeouts = resolveTimeouts(env);
+
   const agent = new Agent({
-    // All three limits share one setting. None of them caps total duration:
-    // a large download that keeps flowing is never cut off.
-    connect: { timeout: env.UPSTREAM_TIMEOUT_MS }, // TCP connect
-    headersTimeout: env.UPSTREAM_TIMEOUT_MS, // wait for response headers
-    bodyTimeout: env.UPSTREAM_TIMEOUT_MS, // max idle gap between body chunks
+    connect: { timeout: timeouts.connectMs }, // TCP connect
+    headersTimeout: timeouts.headersMs, // wait for response headers
+    bodyTimeout: timeouts.idleMs, // max idle gap between body chunks
   });
 
   return {
@@ -83,14 +87,35 @@ export function createForwarder(env: Env): Forwarder {
         ? limitBody(request.raw, limit)
         : null;
 
+      // One controller serves two causes: the client leaving and the total
+      // timeout firing. `timedOut` tells them apart in the catch below.
+      const controller = new AbortController();
+      let timedOut = false;
+
       // Aborted when the client's connection closes before we finished
       // answering. `writableFinished` is true after a normal completion, so
       // an ordinary "close" at the end of a response aborts nothing.
-      const controller = new AbortController();
       const onClientClose = (): void => {
         if (!reply.raw.writableFinished) controller.abort();
       };
       reply.raw.once("close", onClientClose);
+
+      // Optional cap on the whole exchange. It must outlive this function:
+      // `forward()` returns while the body is still streaming, so the timer
+      // is cleared when the response closes, not in the `finally` below.
+      if (timeouts.totalMs !== null) {
+        const totalMs = timeouts.totalMs;
+        const totalTimer = setTimeout(() => {
+          timedOut = true;
+          request.log.warn(
+            { routeId: rule.id, totalTimeoutMs: totalMs },
+            "total request time limit exceeded",
+          );
+          controller.abort();
+        }, totalMs);
+        totalTimer.unref();
+        reply.raw.once("close", () => clearTimeout(totalTimer));
+      }
 
       try {
         const upstream = await agent
@@ -116,8 +141,18 @@ export function createForwarder(env: Env): Forwarder {
             signal: controller.signal,
           })
           .catch((error: unknown): never => {
-            // Our own abort: the client left. That's not a failure of the
-            // downstream, so it must not become a 502 or an error-level log.
+            // Our own total timeout fired. Checked before the client-abort
+            // case, because both go through the same controller.
+            if (timedOut) {
+              throw new GatewayError(
+                ErrorCode.GATEWAY_TIMEOUT,
+                "Request exceeded the maximum allowed duration",
+                { cause: error },
+              );
+            }
+
+            // The client left. That's not a failure of the downstream, so it
+            // must not become a 502 or an error-level log.
             if (controller.signal.aborted) {
               throw new GatewayError(
                 ErrorCode.CLIENT_CLOSED_REQUEST,
@@ -175,9 +210,10 @@ export function createForwarder(env: Env): Forwarder {
         // Status, filtered headers, then the body stream. Fastify pipes it to
         // the client and handles backpressure. If the client leaves during
         // the stream, Fastify destroys it, which cancels the upstream body.
-        // If the stream fails AFTER headers went out (stall, reset, or the
-        // upload crossing the limit late), the status can't change any more:
-        // Fastify destroys the client connection and logs the failure.
+        // If the stream fails AFTER headers went out (stall, reset, the
+        // upload crossing the limit late, or the total timeout), the status
+        // can't change any more: Fastify destroys the client connection and
+        // logs the failure.
         return reply
           .status(upstream.statusCode)
           .headers(headers)

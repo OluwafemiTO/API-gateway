@@ -9,6 +9,12 @@ const envSchema = z.object({
     .default("info"),
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).default(30_000),
   MAX_REQUEST_BODY_BYTES: z.coerce.number().int().positive().default(10_485_760),
+  // Optional per-phase overrides. Each falls back to UPSTREAM_TIMEOUT_MS.
+  UPSTREAM_CONNECT_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).optional(),
+  UPSTREAM_HEADERS_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).optional(),
+  UPSTREAM_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).optional(),
+  // Optional hard cap on the whole exchange. Unset means no cap.
+  UPSTREAM_TOTAL_TIMEOUT_MS: z.coerce.number().int().positive().max(86_400_000).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;
