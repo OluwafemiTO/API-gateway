@@ -65,6 +65,9 @@ export function createForwarder(env: Env): Forwarder {
   const timeouts = resolveTimeouts(env);
 
   const agent = new Agent({
+    // Cap on simultaneous connections to ONE origin. Beyond it, requests wait
+    // in undici's queue instead of opening more sockets to the downstream.
+    connections: env.UPSTREAM_MAX_CONNECTIONS,
     connect: { timeout: timeouts.connectMs }, // TCP connect
     headersTimeout: timeouts.headersMs, // wait for response headers
     bodyTimeout: timeouts.idleMs, // max idle gap between body chunks

@@ -15,6 +15,8 @@ const envSchema = z.object({
   UPSTREAM_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).optional(),
   // Optional hard cap on the whole exchange. Unset means no cap.
   UPSTREAM_TOTAL_TIMEOUT_MS: z.coerce.number().int().positive().max(86_400_000).optional(),
+  // Max simultaneous connections to ONE downstream origin. Extra requests wait in a queue.
+  UPSTREAM_MAX_CONNECTIONS: z.coerce.number().int().positive().max(10_000).default(128),
 });
 
 export type Env = z.infer<typeof envSchema>;
