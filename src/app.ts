@@ -1,7 +1,11 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import type { Env } from "./config/env.js";
-import { errorHandler } from "./errors/error-handler.js";
+import {
+  errorHandler,
+  frameworkErrorHandler,
+  notFoundHandler,
+} from "./errors/error-handler.js";
 import rawBody from "./plugins/raw-body.js";
 import requestId, { resolveRequestId } from "./plugins/request-id.js";
 import { createForwarder } from "./proxy/forwarder.js";
@@ -40,6 +44,10 @@ export async function buildApp(
     // client sends. `genReqId` reads and validates the header itself.
     requestIdHeader: false,
     genReqId: (req) => resolveRequestId(req.headers["x-request-id"]),
+
+    // Errors Fastify raises before routing (such as a malformed percent-
+    // encoding in the URL) bypass setErrorHandler, so they get their own hook.
+    frameworkErrors: frameworkErrorHandler,
   });
 
   const forwarder = createForwarder(env);
@@ -77,6 +85,9 @@ export async function buildApp(
     sweeper.unref(); // never keeps the process alive on its own
     app.server.once("close", () => clearInterval(sweeper));
   });
+
+  // Anything that reaches here used a method the catch-all doesn't cover.
+  app.setNotFoundHandler(notFoundHandler);
 
   // Every path arrives here and our own matcher decides, which keeps the route
   // table swappable at runtime.

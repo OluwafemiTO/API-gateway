@@ -4,14 +4,6 @@ import type { RouteRule } from "./config/route-rules.schema.js";
 import { buildApp } from "./app.js";
 import { RouteTable } from "./routing/route-table.js";
 
-/**
- * Maximum time to wait for in-flight requests to finish during shutdown.
- * If they haven't finished by then, the process exits anyway, so a stuck
- * connection can never keep the gateway alive forever.
- * Hardcoded for now. It can become an env variable later if you need it.
- */
-const SHUTDOWN_TIMEOUT_MS = 10_000;
-
 async function main(): Promise<void> {
   // --- 1. Environment and route rules --------------------------------------
   // Both are validated before Fastify exists. Any failure (bad env, missing or
@@ -32,6 +24,7 @@ async function main(): Promise<void> {
   // `routeTable.replace(...)` on this same instance.
   const routeTable = new RouteTable(routeRules);
   const app = await buildApp(env, routeTable);
+  const shutdownTimeoutMs = env.SHUTDOWN_TIMEOUT_MS;
 
   // The rules aren't used for routing yet (M3). Logging the IDs confirms what
   // was loaded. Only IDs are logged, never targets, to avoid leaking internal
@@ -61,7 +54,7 @@ async function main(): Promise<void> {
     setTimeout(() => {
       app.log.error("shutdown timed out, forcing exit");
       process.exit(1);
-    }, SHUTDOWN_TIMEOUT_MS).unref();
+    }, shutdownTimeoutMs).unref();
 
     try {
       await app.close();

@@ -18,6 +18,8 @@ export const ErrorCode = {
   CLIENT_CLOSED_REQUEST: "CLIENT_CLOSED_REQUEST",
   /** The request body is larger than the configured limit. */
   PAYLOAD_TOO_LARGE: "PAYLOAD_TOO_LARGE",
+  /** The HTTP method is not one this gateway proxies (for example WebDAV methods). */
+  METHOD_NOT_SUPPORTED: "METHOD_NOT_SUPPORTED",
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

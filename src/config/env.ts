@@ -17,6 +17,9 @@ const envSchema = z.object({
   UPSTREAM_TOTAL_TIMEOUT_MS: z.coerce.number().int().positive().max(86_400_000).optional(),
   // Max simultaneous connections to ONE downstream origin. Extra requests wait in a queue.
   UPSTREAM_MAX_CONNECTIONS: z.coerce.number().int().positive().max(10_000).default(128),
+  // How long shutdown waits for in-flight requests before forcing exit. Keep
+  // Docker's stop_grace_period a few seconds LONGER than this value.
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).default(10_000),
 });
 
 export type Env = z.infer<typeof envSchema>;
