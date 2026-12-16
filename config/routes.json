@@ -1,0 +1,7 @@
+{
+  "routes": [
+    { "id": "users", "path": "/api/users/*", "target": "http://localhost:3001" },
+    { "id": "orders", "path": "/api/orders/*", "target": "http://localhost:3002" },
+    { "id": "payments", "path": "/api/payments/*", "target": "http://localhost:3003" }
+  ]
+}

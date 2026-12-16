@@ -1,0 +1,19 @@
+/**
+ * Machine-readable error codes returned to clients in the `error.code` field.
+ * Clients branch on these. The human-readable message may change, so the
+ * codes are the stable contract.
+ */
+export const ErrorCode = {
+  /** No configured route rule matches the request path. */
+  ROUTE_NOT_FOUND: "ROUTE_NOT_FOUND",
+  /** The request itself was rejected by Fastify (malformed, too large...). */
+  BAD_REQUEST: "BAD_REQUEST",
+  /** Downstream unreachable: refused, DNS failure, reset. (M6) */
+  BAD_GATEWAY: "BAD_GATEWAY",
+  /** Downstream did not answer in time. (M6) */
+  GATEWAY_TIMEOUT: "GATEWAY_TIMEOUT",
+  /** Unexpected bug inside the gateway. */
+  INTERNAL_ERROR: "INTERNAL_ERROR",
+} as const;
+
+export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
