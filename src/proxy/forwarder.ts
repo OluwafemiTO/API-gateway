@@ -4,6 +4,7 @@ import type { Env } from "../config/env.js";
 import type { RouteRule } from "../config/route-rules.schema.js";
 import { ErrorCode } from "../errors/error-codes.js";
 import { GatewayError } from "../errors/gateway-error.js";
+import { declaredLength, limitBody } from "./body-limit.js";
 import {
   buildClientHeaders,
   buildUpstreamHeaders,
@@ -30,12 +31,24 @@ function isBodyless(method: string, status: number): boolean {
   return method === "HEAD" || status < 200 || status === 204 || status === 304;
 }
 
+/** The 413 error. The message is safe to show: it only states the limit. */
+function tooLarge(limit: number): GatewayError {
+  return new GatewayError(
+    ErrorCode.PAYLOAD_TOO_LARGE,
+    `Request body exceeds the ${limit} byte limit`,
+  );
+}
+
 /**
  * Creates the forwarder. One undici Agent is shared for the life of the
  * process so connections to each downstream are pooled and reused.
  *
- * Streaming (NFR-1): the request body goes in as a Readable and the response
+ * Streaming (NFR-1): the request body goes in as a stream and the response
  * body comes out as a Readable. Neither is ever held fully in memory.
+ *
+ * Body limit: a declared Content-Length over the limit is rejected before the
+ * downstream is contacted. Undeclared (chunked) bodies are counted as they
+ * stream and the upstream request is aborted when the limit is crossed.
  *
  * Failures (FR-14, FR-15): errors from undici are mapped to GatewayErrors
  * (504 for timeouts, 502 for unreachable/reset). Unrecognized errors are
@@ -56,6 +69,19 @@ export function createForwarder(env: Env): Forwarder {
   return {
     async forward(request, reply, rule) {
       const startedAt = performance.now();
+
+      // A route's own limit wins over the global default.
+      const limit = rule.maxBodyBytes ?? env.MAX_REQUEST_BODY_BYTES;
+
+      // Cheapest check first: the client announced a size that is too big, so
+      // there is no reason to contact the downstream at all.
+      const declared = declaredLength(request.headers);
+      if (declared !== null && declared > limit) throw tooLarge(limit);
+
+      // Counts bytes as they stream. Null when the request has no body.
+      const limited = requestHasBody(request.headers)
+        ? limitBody(request.raw, limit)
+        : null;
 
       // Aborted when the client's connection closes before we finished
       // answering. `writableFinished` is true after a normal completion, so
@@ -84,16 +110,14 @@ export function createForwarder(env: Env): Forwarder {
               protocol: request.protocol,
               requestId: request.id,
             }),
-            // The raw, unread incoming stream. Used for every method, because
-            // Fastify doesn't parse (or expose) bodies on GET/HEAD. No body -> null.
-            body: requestHasBody(request.headers) ? request.raw : null,
+            // The counted request stream. Used for every method, because
+            // Fastify doesn't parse (or expose) bodies on GET/HEAD.
+            body: limited ? limited.body : null,
             signal: controller.signal,
           })
           .catch((error: unknown): never => {
             // Our own abort: the client left. That's not a failure of the
             // downstream, so it must not become a 502 or an error-level log.
-            // The error handler logs it quietly (4xx) and the send is a no-op
-            // because nobody is listening.
             if (controller.signal.aborted) {
               throw new GatewayError(
                 ErrorCode.CLIENT_CLOSED_REQUEST,
@@ -101,6 +125,10 @@ export function createForwarder(env: Env): Forwarder {
                 { cause: error },
               );
             }
+
+            // The body crossed the limit while streaming. The generator threw
+            // to abort the upstream request, and this turns it into a 413.
+            if (limited?.exceeded()) throw tooLarge(limit);
 
             // The client's request stream itself failed (for example, an
             // upload cut off). Rethrow the original; nobody is left to answer.
@@ -147,9 +175,9 @@ export function createForwarder(env: Env): Forwarder {
         // Status, filtered headers, then the body stream. Fastify pipes it to
         // the client and handles backpressure. If the client leaves during
         // the stream, Fastify destroys it, which cancels the upstream body.
-        // If the stream fails AFTER headers went out (stall, reset), the
-        // status can't change any more: Fastify destroys the client
-        // connection and logs the failure.
+        // If the stream fails AFTER headers went out (stall, reset, or the
+        // upload crossing the limit late), the status can't change any more:
+        // Fastify destroys the client connection and logs the failure.
         return reply
           .status(upstream.statusCode)
           .headers(headers)

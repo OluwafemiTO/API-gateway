@@ -16,6 +16,8 @@ export const ErrorCode = {
   INTERNAL_ERROR: "INTERNAL_ERROR",
   /** The client closed the connection before we could answer. Only logged, never delivered (nobody is listening). */
   CLIENT_CLOSED_REQUEST: "CLIENT_CLOSED_REQUEST",
+  /** The request body is larger than the configured limit. */
+  PAYLOAD_TOO_LARGE: "PAYLOAD_TOO_LARGE",
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

@@ -60,6 +60,7 @@ const routeRuleSchema = z.strictObject({
   id: z.string().trim().min(1, "id must not be empty"),
   path: pathSchema,
   target: targetSchema,
+  maxBodyBytes: z.number().int().positive().optional(),
 });
 
 /** The whole routes.json file. */

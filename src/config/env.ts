@@ -8,6 +8,7 @@ const envSchema = z.object({
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().positive().max(300_000).default(30_000),
+  MAX_REQUEST_BODY_BYTES: z.coerce.number().int().positive().default(10_485_760),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -54,6 +54,10 @@ export function errorHandler(
     request.log.info({ code, status }, "request rejected");
   }
 
+  // The request body was left (partly) unread. Ask Node to close the
+  // connection after this response instead of draining a possibly huge upload.
+  if (code === ErrorCode.PAYLOAD_TOO_LARGE) reply.header("connection", "close");
+
   reply.status(status).send({
     error: { code, message, requestId: request.id },
   });
