@@ -14,6 +14,8 @@ export const ErrorCode = {
   GATEWAY_TIMEOUT: "GATEWAY_TIMEOUT",
   /** Unexpected bug inside the gateway. */
   INTERNAL_ERROR: "INTERNAL_ERROR",
+  /** The client closed the connection before we could answer. Only logged, never delivered (nobody is listening). */
+  CLIENT_CLOSED_REQUEST: "CLIENT_CLOSED_REQUEST",
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

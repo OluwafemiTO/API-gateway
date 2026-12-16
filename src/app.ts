@@ -58,6 +58,26 @@ export async function buildApp(
   app.setErrorHandler(errorHandler);
   await app.register(rawBody);
 
+  // Graceful shutdown: once close() begins, tell every client to drop its
+  // connection after the current response. Fastify's close() only closes
+  // connections that are idle at that instant. A keep-alive connection that
+  // was busy then goes idle later and would hold the server open until the
+  // keep-alive timeout. `Connection: close` makes Node end the socket when
+  // the response completes. In-flight requests still finish normally.
+  let closing = false;
+  app.addHook("preClose", async () => {
+    closing = true;
+
+    // Connections whose response was already streaming when shutdown began
+    // can't be told `Connection: close` (their headers are gone). They go
+    // idle when the response ends, and Node's close() only drops connections
+    // that are idle at the moment it is called. So we keep sweeping idle
+    // connections until the server has fully closed.
+    const sweeper = setInterval(() => app.server.closeIdleConnections(), 50);
+    sweeper.unref(); // never keeps the process alive on its own
+    app.server.once("close", () => clearInterval(sweeper));
+  });
+
   // Every path arrives here and our own matcher decides, which keeps the route
   // table swappable at runtime.
   app.all("/*", createProxyHandler(routeTable, forwarder));

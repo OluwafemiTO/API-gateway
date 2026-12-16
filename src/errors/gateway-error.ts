@@ -7,6 +7,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   [ErrorCode.BAD_GATEWAY]: 502,
   [ErrorCode.GATEWAY_TIMEOUT]: 504,
   [ErrorCode.INTERNAL_ERROR]: 500,
+  [ErrorCode.CLIENT_CLOSED_REQUEST]: 499, // nginx's convention for this case
 };
 
 /**

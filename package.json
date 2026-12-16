@@ -8,7 +8,9 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test \"test/unit/**/*.test.ts\""
+    "test": "node --import tsx --test --test-force-exit --test-timeout=20000 \"test/**/*.test.ts\"",
+    "test:unit": "node --import tsx --test --test-force-exit --test-timeout=20000 \"test/unit/**/*.test.ts\"",
+    "test:integration": "node --import tsx --test --test-force-exit --test-timeout=20000 \"test/integration/**/*.test.ts\""
   },
   "keywords": [],
   "author": "",
