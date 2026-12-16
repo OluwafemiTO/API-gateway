@@ -1,7 +1,7 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { ErrorCode } from "../errors/error-codes.js";
 import { GatewayError } from "../errors/gateway-error.js";
-import { hasDotSegments } from "../routing/path-safety.js";
+import { findPathProblem } from "../routing/path-safety.js";
 import type { RouteTable } from "../routing/route-table.js";
 import type { Forwarder } from "./forwarder.js";
 
@@ -20,12 +20,16 @@ export function createProxyHandler(routeTable: RouteTable, forwarder: Forwarder)
     const pathname =
       queryStart === -1 ? request.url : request.url.slice(0, queryStart);
 
-    // Checked BEFORE matching, so a traversal attempt gets a 400 whether or
-    // not any rule would have matched it. See path-safety.ts for the reasoning.
-    if (hasDotSegments(pathname)) {
+    // Checked BEFORE matching, so an ambiguous path gets a 400 whether or not
+    // any rule would have matched it. See path-safety.ts for the reasoning.
+    // The reason is logged for operators. The client gets a generic message,
+    // which never echoes the path back.
+    const problem = findPathProblem(pathname);
+    if (problem !== null) {
+      request.log.info({ pathProblem: problem }, "request path rejected");
       throw new GatewayError(
         ErrorCode.BAD_REQUEST,
-        "Request path must not contain dot segments",
+        "Request path contains ambiguous or unsafe sequences",
       );
     }
 
