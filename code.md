@@ -2,7 +2,7 @@
 
 This document explains every part of the gateway: what each file does, why it is written that way, and how the pieces fit together. It is detailed enough that someone could rebuild the project from it, and it records the decisions so you can defend them.
 
-It describes the project as of the end of Phase 1 (M1 to M7) plus the request-ID validation fix.
+It describes the project as of the end of Phase 1 (M1 to M7) and the Phase 1.5 hardening that followed: automated integration tests, the shutdown and client-abort fixes, request body limits, split timeouts, a connection cap, path safety, and clean handling of errors Fastify raises before our code runs.
 
 ---
 
@@ -32,6 +32,10 @@ These decisions explain almost every line of code.
 | Prepare for hot reload | Handlers ask a `RouteTable` for the active rules on every request. Replacing rules later is one method call (constraint 5.1). |
 | Don't guess about errors | Recognized undici errors map to 502 or 504. Anything else stays a generic 500 with the real cause logged. |
 | Logs are for operators, bodies are for clients | Clients get safe, generic messages. Causes go to logs. Query strings, headers and bodies are not logged. |
+| Every refusal uses the gateway's shape | Errors Fastify raises before our handler runs (bad URL, unsupported method) are intercepted, so no default Fastify body, echoed path or missing request ID ever reaches a client. |
+| Cancel work nobody is waiting for | A client abort, the total timeout or an oversized body aborts the upstream request, so downstreams stop working for nobody. |
+| Reject ambiguity, never normalize | Paths that two parties could read differently are refused with a 400. The gateway never rewrites what it forwards. |
+| Limits are explicit and configurable | Body size, connection count, timeouts and the shutdown window all have safe defaults and can be changed through env or the route rule. |
 
 ## 3. Tech stack and why
 
@@ -51,26 +55,40 @@ Deliberately **not** used: `@fastify/autoload` (hides registration order), `@fas
 ```
 api-gateway/
 ├── package.json            ESM, scripts, dependencies
-├── tsconfig.json           NodeNext modules, strict
+├── tsconfig.json           NodeNext modules, strict (covers src/ only)
 ├── .env.example            every env variable with defaults
 ├── config/routes.json      route rules (data, not code)
 ├── scripts/fake-services/  throwaway downstream servers for manual tests
 ├── src/
 │   ├── server.ts           process entry: env, rules, app, signals, listen
 │   ├── app.ts              buildApp(env, routeTable): assembles Fastify, never listens
-│   ├── config/             env + route-rule schemas and loaders (Zod)
+│   ├── config/
+│   │   ├── env.ts                  environment schema and loader
+│   │   ├── timeouts.ts             resolves the upstream timeouts from env
+│   │   ├── route-rules.schema.ts   route rule schema (FR-3 rules)
+│   │   └── route-rules.loader.ts   reads, parses and validates routes.json
 │   ├── routing/            matcher, route table, path safety (all Fastify-free)
-│   ├── proxy/              handler, forwarder, header rules, upstream error mapping
-│   ├── errors/             error codes, GatewayError, unified error handler
+│   ├── proxy/
+│   │   ├── proxy.handler.ts        the catch-all handler
+│   │   ├── forwarder.ts            undici Agent, streaming, abort, timeouts
+│   │   ├── body-limit.ts           byte-counting wrapper for request bodies
+│   │   ├── headers.ts              hop-by-hop, Host, X-Forwarded-*
+│   │   └── upstream-errors.ts      undici error to 502/504 mapping
+│   ├── errors/             error codes, GatewayError, error handlers
 │   └── plugins/            request-id, raw-body
-└── test/unit/              node:test unit tests
+└── test/
+    ├── unit/               pure-logic tests
+    ├── integration/        real gateway, real sockets, in-process fake downstreams
+    └── helpers/            fake upstreams, gateway starter, raw HTTP client
 ```
 
-**Why `server.ts` and `app.ts` are separate.** Starting a process and building an app are different jobs. Tests can call `buildApp()` and inject requests without binding a port.
+**Why `server.ts` and `app.ts` are separate.** Starting a process and building an app are different jobs. Tests call `buildApp()` and listen on a random port without touching the process entry point.
 
 **Why "route rule".** The word "route" means a Fastify endpoint in most apps. Here it means a config entry, so the code says *route rule* (`RouteRule`, `route-rules.loader.ts`) to avoid confusion.
 
 **ESM detail.** `package.json` has `"type": "module"` and `tsconfig.json` uses `NodeNext`. Relative imports must therefore end in `.js` even in `.ts` files (`import ... from "./config/env.js"`).
+
+**Test files are not type-checked.** `tsconfig.json` only includes `src`, and `tsx` runs tests without checking types. A `tsconfig.test.json` is a possible later addition.
 
 ## 5. Configuration files
 
@@ -82,7 +100,7 @@ Key points:
 - `dev`: `tsx watch --env-file=.env src/server.ts | pino-pretty`. Watch mode, env from `.env`, readable logs.
 - `build`: `tsc`. `start`: `node dist/server.js`. `start` has **no** `--env-file`, because in Docker the variables come from the container environment.
 - `typecheck`: `tsc --noEmit`.
-- `test`: `node --import tsx --test "test/unit/**/*.test.ts"`. The glob is quoted so Node expands it, not the shell.
+- `test`, `test:unit`, `test:integration`: `node --import tsx --test --test-force-exit --test-timeout=20000 "<glob>"`. The glob is quoted so Node expands it, not the shell. `--test-force-exit` ends the run even if a failed test left a server open (without it, one failure could hang the terminal for minutes), and `--test-timeout` fails any single test after 20 seconds.
 
 ### `tsconfig.json`
 
@@ -96,6 +114,19 @@ HOST=0.0.0.0
 ROUTES_CONFIG_PATH=config/routes.json
 LOG_LEVEL=info
 UPSTREAM_TIMEOUT_MS=30000
+MAX_REQUEST_BODY_BYTES=10485760
+
+# Optional per-phase overrides. Each falls back to UPSTREAM_TIMEOUT_MS when unset.
+# UPSTREAM_CONNECT_TIMEOUT_MS=5000
+# UPSTREAM_HEADERS_TIMEOUT_MS=30000
+# UPSTREAM_IDLE_TIMEOUT_MS=30000
+# Optional cap on the whole exchange (upload + wait + response). Unset means no cap.
+# UPSTREAM_TOTAL_TIMEOUT_MS=600000
+# Max simultaneous connections to a single downstream origin. Extra requests queue.
+# UPSTREAM_MAX_CONNECTIONS=128
+# Max time shutdown waits for in-flight requests before forcing exit (code 1).
+# Docker's stop_grace_period must be longer than this.
+# SHUTDOWN_TIMEOUT_MS=10000
 ```
 
 ### `config/routes.json`
@@ -121,7 +152,7 @@ The process entry point. In order:
 3. **`buildApp(env, routeTable)`**, then log `route rules loaded` with the count and the route **IDs only** (not targets, to keep internal hostnames out of logs).
 4. **Register signal handlers** for `SIGTERM` (Docker, orchestrators) and `SIGINT` (Ctrl+C):
    - ignore repeat signals while shutting down,
-   - start a 10 second force-exit timer (`SHUTDOWN_TIMEOUT_MS`, `unref()`'d so it never keeps the process alive),
+   - start a force-exit timer of `env.SHUTDOWN_TIMEOUT_MS` (default 10 seconds, `unref()`'d so it never keeps the process alive),
    - `await app.close()`, which stops accepting connections and waits for in-flight requests,
    - exit 0 on success, 1 on error or timeout.
 5. **`app.listen({ port, host })`.** A failure (port in use) is logged as fatal and exits 1.
@@ -132,17 +163,39 @@ The process entry point. In order:
 
 ### `env.ts`
 
-A Zod schema for the five variables, and `loadEnv(source = process.env)`.
+A Zod schema for the environment, and `loadEnv(source = process.env)`.
 
-| Variable | Rule | Why |
-|---|---|---|
-| `PORT` | coerced int, 1 to 65535, default 3000 | Env vars are strings, so `z.coerce` converts them. `PORT=abc` becomes `NaN` and fails. `PORT=""` becomes 0 and fails `min(1)`. |
-| `HOST` | non-empty, default `0.0.0.0` | A container must listen on all interfaces to be reachable. |
-| `ROUTES_CONFIG_PATH` | non-empty, default `config/routes.json` | Resolved against the working directory by the loader. |
-| `LOG_LEVEL` | enum of Pino levels, default `info` | Pino's own error for an unknown level is vague. |
-| `UPSTREAM_TIMEOUT_MS` | coerced positive int, max 300000, default 30000 | The cap stops a typo from meaning "never time out". |
+| Variable | Rule | Default | Why |
+|---|---|---|---|
+| `PORT` | coerced int, 1 to 65535 | 3000 | Env vars are strings, so `z.coerce` converts them. `PORT=abc` becomes `NaN` and fails. `PORT=""` becomes 0 and fails `min(1)`. |
+| `HOST` | non-empty | `0.0.0.0` | A container must listen on all interfaces to be reachable. |
+| `ROUTES_CONFIG_PATH` | non-empty | `config/routes.json` | Resolved against the working directory by the loader. |
+| `LOG_LEVEL` | enum of Pino levels | `info` | Pino's own error for an unknown level is vague. |
+| `UPSTREAM_TIMEOUT_MS` | positive int, max 300000 | 30000 | The default for the connect, headers and idle timeouts. The cap stops a typo from meaning "never time out". |
+| `UPSTREAM_CONNECT_TIMEOUT_MS` | optional, same rules | unset | Overrides the connect timeout only. |
+| `UPSTREAM_HEADERS_TIMEOUT_MS` | optional, same rules | unset | Overrides the wait for response headers only. |
+| `UPSTREAM_IDLE_TIMEOUT_MS` | optional, same rules | unset | Overrides the idle gap allowed between body chunks. |
+| `UPSTREAM_TOTAL_TIMEOUT_MS` | optional positive int, max 86400000 | unset (no cap) | Hard cap on the whole exchange. Off unless set. |
+| `MAX_REQUEST_BODY_BYTES` | positive int | 10485760 (10 MiB) | Default request body limit. A route rule can override it. There is deliberately no "unlimited" value: a route that needs huge uploads gets a huge explicit number. |
+| `UPSTREAM_MAX_CONNECTIONS` | positive int, max 10000 | 128 | Connection cap per downstream origin. |
+| `SHUTDOWN_TIMEOUT_MS` | positive int, max 300000 | 10000 | How long shutdown waits for in-flight requests before forcing exit. Docker's `stop_grace_period` must be longer. |
 
 `loadEnv` **throws** instead of calling `process.exit`, which keeps it testable. `server.ts` catches and exits. The `source` parameter lets tests pass a plain object.
+
+### `timeouts.ts`
+
+`resolveTimeouts(env)` is a pure function returning `{ connectMs, headersMs, idleMs, totalMs }`. The three phase timeouts each take their own override if set and otherwise fall back to `UPSTREAM_TIMEOUT_MS`, so a setup that only knows the old single setting behaves as before. `totalMs` is `null` unless `UPSTREAM_TOTAL_TIMEOUT_MS` is set.
+
+What each one means:
+
+| Timeout | Measures | Enforced by |
+|---|---|---|
+| connect | establishing the TCP connection | undici (`connect.timeout`) |
+| headers | waiting for response headers after the request is sent | undici (`headersTimeout`) |
+| idle | silence between two chunks of the response body | undici (`bodyTimeout`) |
+| total | the whole exchange: upload, wait and response | the forwarder (a timer that aborts the request) |
+
+None of the first three caps total duration, so a large download that keeps flowing is never cut off. A slow client counts against the total timeout on purpose, because the gateway's resources are tied up either way.
 
 ### `route-rules.schema.ts`
 
@@ -150,7 +203,7 @@ Zod schema for `routes.json`, enforcing the FR-3 rules.
 
 - **`pathSchema`**: a regex allowing an exact path (`/api/users`) or a prefix path whose only `*` is a final `/*` segment (`/api/users/*`, `/*`). Whitespace, `?` and `#` are rejected. Mid-path wildcards (`/a/*/b`) are rejected, because supporting them would need a pattern engine we do not need, and silently never matching is worse than failing loudly.
 - **`targetSchema`**: `z.url` restricted to http/https, then two refinements: it must be an **origin only** (path `/`, no query, no hash), and it must have **no credentials**. A target path would make "is the original path prepended or replaced?" ambiguous under FR-7, and credentials would leak into logs. The `error` callback gives "target is required" for a missing field and "Invalid target..." for a malformed one.
-- **`routeRuleSchema`**: a `z.strictObject` with `id` (trimmed, non-empty), `path`, `target`. Strict mode rejects unknown keys, which catches typos like `traget`.
+- **`routeRuleSchema`**: a `z.strictObject` with `id` (trimmed, non-empty), `path`, `target`, and an optional `maxBodyBytes` (positive integer, overrides the global body limit for that route). Strict mode rejects unknown keys, which catches typos like `traget`.
 - **`routeConfigSchema`**: `{ routes: RouteRule[] }`, at least one route, plus a `superRefine` that rejects **duplicate ids** and **duplicate paths**, each issue pointing at the exact index. Duplicate paths are rejected because two identical patterns can never both win, so one would be dead config.
 - **`RouteRule`** type: inferred from the schema, used everywhere.
 
@@ -206,37 +259,64 @@ Sorting and indexing happen once, in `replace()`/constructor, not per request. S
 
 ### `path-safety.ts`
 
-`hasDotSegments(pathname)` returns true if any `/`-separated segment is `.` or `..`, including percent-encoded dots (`%2e`, `%2E`).
+`findPathProblem(pathname)` returns the first problem found in a path, or `null` when it is safe. `hasDotSegments` is the first check inside it and is also exported.
 
-**Why it exists.** The gateway routes on the raw path and forwards that raw path. A downstream that normalizes dot segments would turn `/api/users/../orders/1` into `/orders/1`, so the gateway would route by one interpretation while the service acts on another. No legitimate client sends dot segments (browsers and curl normalize first), so the gateway rejects them with a 400. Only dots are decoded; segments like `a..b`, `.hidden` or `...` are allowed.
+**Why it exists.** The gateway routes on the raw path and forwards that same raw path. If a downstream interprets some sequence differently (as a separator, as an encoded character, as a dot segment), a request can be routed by one interpretation while the service acts on another. For example, `/api//users/1` matches only the `/api/*` rule, but a downstream that collapses `//` would serve it as `/api/users/1`, skipping a more specific `users` rule. That matters most once per-route policies exist. No legitimate client sends these sequences, so they are rejected, never normalized.
+
+| Problem | Sequences | Reason |
+|---|---|---|
+| `dot-segment` | `.` or `..`, plain or `%2e`-encoded | Resolved by some servers, not by the gateway. |
+| `backslash` | `\`, `%5c` | Some servers treat it as `/`. |
+| `encoded-slash` | `%2f` | Servers disagree on whether it separates segments. |
+| `double-encoding` | `%252e`, `%252f`, `%255c` and deeper nesting | A downstream that decodes twice would see a dot or slash. |
+| `null-byte` | `%00` | Truncates the path in some stacks. |
+| `repeated-slash` | `//` | Some servers collapse it, which breaks route matching. |
+
+The checks run on the raw string and never decode it, since decoding would repeat the ambiguity being guarded against. Only the **path** is checked: query strings pass through untouched. Legitimate encodings (`%C3%A9`, `%20`, a literal `%25`, an encoded dot inside a longer segment) are allowed. The handler logs the reason and returns a generic 400 that does not echo the path.
+
+One known cost: `%2f` and `//` are occasionally legitimate (an ID containing a slash). If a service needs that, the safe direction is a per-route opt-in, which does not exist yet.
 
 ## 9. The error layer: `src/errors/`
 
 ### `error-codes.ts`
 
-A const object and matching type of machine-readable codes: `ROUTE_NOT_FOUND`, `BAD_REQUEST`, `BAD_GATEWAY`, `GATEWAY_TIMEOUT`, `INTERNAL_ERROR`. Clients branch on codes. Messages may change.
+A const object and matching type of machine-readable codes. Clients branch on codes. Messages may change.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `ROUTE_NOT_FOUND` | 404 | No route rule matches the path. |
+| `BAD_REQUEST` | 400 | Malformed request, unsafe path, or malformed URL. |
+| `PAYLOAD_TOO_LARGE` | 413 | The request body exceeds the configured limit. |
+| `CLIENT_CLOSED_REQUEST` | 499 | The client left before we could answer. Logged only, since nobody is listening. |
+| `BAD_GATEWAY` | 502 | Downstream refused, reset, or DNS failed. |
+| `GATEWAY_TIMEOUT` | 504 | A downstream timeout, or the total timeout. |
+| `METHOD_NOT_SUPPORTED` | 501 | A method the gateway does not proxy (for example WebDAV). |
+| `INTERNAL_ERROR` | 500 | An unexpected gateway bug. |
 
 ### `gateway-error.ts`
 
-`GatewayError extends Error` carrying a `code` and a `statusCode` derived from a lookup table (404, 400, 502, 504, 500). Its `message` is sent to clients, so it must be safe: no hostnames, no stack traces. Sensitive detail goes in `cause`, which is logged but never sent.
+`GatewayError extends Error` carrying a `code` and a `statusCode` derived from a lookup table. Its `message` is sent to clients, so it must be safe: no hostnames, no stack traces. Sensitive detail goes in `cause`, which is logged but never sent.
 
 ### `error-handler.ts`
 
-The single place errors become responses (FR-16). Output shape:
+The single place where errors become responses (FR-16). Every gateway-generated error has this shape:
 
 ```json
 { "error": { "code": "...", "message": "...", "requestId": "..." } }
 ```
 
-Three kinds of error arrive:
+Four functions share one private helper, `sendError`, so the shape cannot drift:
 
-1. **`GatewayError`**: its own status, code and safe message.
-2. **Fastify 4xx errors** (malformed request, etc.): status kept, code `BAD_REQUEST`, Fastify's message (considered safe).
-3. **Anything else**: a bug. Client gets a generic `500 INTERNAL_ERROR` ("Internal gateway error"). The real error is logged.
+1. **`errorHandler`** (set with `setErrorHandler`): errors thrown inside our handler.
+   - `GatewayError`: its own status, code and safe message.
+   - Fastify 4xx errors: status kept, code `BAD_REQUEST`.
+   - Anything else: a bug. The client gets a generic `500 INTERNAL_ERROR` and the real error is logged.
+   - Status ≥ 500 logs the full error at `error` level. 4xx logs quietly at `info`, without a stack.
+2. **`frameworkErrorHandler`** (the `frameworkErrors` option): errors Fastify raises **before routing**, which never reach `errorHandler`. The one that matters is `FST_ERR_BAD_URL`, a path with invalid percent-encoding such as `/%zz`. Fastify's default answer used its own shape, had no request ID and echoed the path back. This handler sets the `x-request-id` header itself (the `onRequest` hook has not run yet) and returns a generic `400 BAD_REQUEST`. Anything else is a generic 500.
+3. **`notFoundHandler`** (`setNotFoundHandler`): because `app.all("/*")` catches every path for the standard methods, the only requests that reach it use a method the gateway does not proxy (for example `PROPFIND`). It returns `501 METHOD_NOT_SUPPORTED` with a fixed message. 501 is the status defined for an unrecognized method. 404 would imply the route is missing and 405 would require an `Allow` header.
+4. **`sendError`**: builds the body. For `PAYLOAD_TOO_LARGE` it also sets `Connection: close`, so the gateway does not read through a huge upload it already rejected.
 
-Logging: status ≥ 500 logs the full error (with cause) at `error` level. 4xx logs quietly at `info`, without a stack.
-
-Downstream 4xx and 5xx responses never reach this handler. They are streamed through by the forwarder.
+Downstream 4xx and 5xx responses never reach any of these. They are streamed through by the forwarder.
 
 ## 10. Plugins: `src/plugins/`
 
@@ -262,7 +342,7 @@ Fastify's default parsers read `application/json` and `text/plain` into memory a
 
 The `*` parser also covers requests with no content-type. The forwarder actually reads `request.raw` rather than `request.body`, because Fastify does not run parsers for GET and HEAD and the raw stream always exists. The parser still matters: it stops Fastify from rejecting or buffering bodies on other methods.
 
-Fastify's `bodyLimit` does not apply to this stream, which is what makes unbounded streaming uploads work (and is a known limitation, see section 18).
+Fastify's `bodyLimit` does not apply to this stream, so size is enforced by the gateway's own byte counter in the forwarder (`body-limit.ts`, see section 11).
 
 ## 11. The proxy layer: `src/proxy/`
 
@@ -271,7 +351,7 @@ Fastify's `bodyLimit` does not apply to this stream, which is what makes unbound
 `createProxyHandler(routeTable, forwarder)` returns the one catch-all handler. Per request:
 
 1. Strip the query string from `request.url` to get the `pathname`.
-2. If `hasDotSegments(pathname)`, throw `BAD_REQUEST` (checked **before** matching, so traversal attempts get 400 whether or not a rule would match).
+2. `findPathProblem(pathname)`. If it finds anything, log the reason (`pathProblem`) and throw `BAD_REQUEST` with a generic message. Checked **before** matching, so an ambiguous path gets a 400 whether or not a rule would match it.
 3. `routeTable.match(pathname)` on **every** request. Rules are never captured at registration time.
 4. No match: throw `ROUTE_NOT_FOUND` (404).
 5. Log `route matched` with the route ID, then `forwarder.forward(request, reply, rule)`.
@@ -303,34 +383,33 @@ Four pure functions plus constants.
 
 `createForwarder(env)` returns `{ forward, close }`.
 
-**The undici `Agent`** is created once and shared, so connections are pooled per origin. Three limits all use `UPSTREAM_TIMEOUT_MS`:
+**The undici `Agent`** is created once and shared, so connections are pooled per origin. It is not the global dispatcher, and it is closed on shutdown. Its options come from env: `connections` (the per-origin cap), `connect.timeout`, `headersTimeout` and `bodyTimeout`. Past the connection cap, requests wait in undici's queue instead of opening more sockets. Queued requests are not exposed to the headers timeout, which only starts once a request is sent. They leave the queue when a slot frees, when the client aborts, or when the total timeout fires.
 
-- `connect.timeout`: TCP connect,
-- `headersTimeout`: waiting for response headers after the request is sent,
-- `bodyTimeout`: maximum idle gap between body chunks.
+**`forward(request, reply, rule)`**, in order:
 
-None caps total duration, so a large download that keeps flowing is never cut off.
+1. **Body limit.** The limit is `rule.maxBodyBytes ?? env.MAX_REQUEST_BODY_BYTES`. A declared `Content-Length` over it throws `PAYLOAD_TOO_LARGE` immediately, before the downstream is contacted. Otherwise, when the request has a body, `limitBody()` wraps the stream in a byte counter.
+2. **One `AbortController`** serves two causes: the client leaving (a `close` event on the response before it finished writing) and the total timeout firing. A `timedOut` flag tells them apart.
+3. **Total timeout** (only when configured): a timer aborts the controller and logs `total request time limit exceeded`. The timer is cleared when the response closes, not when `forward()` returns, because `forward()` returns while the body is still streaming.
+4. **`agent.request()`** with the rule's origin, the raw `request.url` as `path` (so nothing is normalized, FR-7 and FR-9), the method, the built upstream headers, the counted body and the abort signal.
+5. **Error handling** (`.catch`), checked in this order:
+   - `timedOut`: throw `GATEWAY_TIMEOUT` ("Request exceeded the maximum allowed duration").
+   - signal aborted: the client left. Throw `CLIENT_CLOSED_REQUEST`, which logs quietly. It must not become a 502 or an error-level log.
+   - `limited.exceeded()`: the body crossed the limit while streaming. Throw `PAYLOAD_TOO_LARGE`.
+   - `request.raw.errored`: the client's own stream failed. Rethrow the original.
+   - `mapUpstreamError`: a recognized undici error becomes a 502 or 504. Anything else is rethrown and becomes a logged 500.
+6. Log `upstream responded` (route ID, status, time to headers). The target is deliberately not logged.
+7. **Bodyless responses** (HEAD, 1xx, 204, 304): `upstream.body.dump()` releases the pooled connection, then status and headers are sent with no payload.
+8. Otherwise status, filtered headers and the body stream are sent. Fastify pipes it with backpressure. If the client leaves during the stream, Fastify destroys it, which cancels the upstream body.
 
-**`forward(request, reply, rule)`:**
-
-1. Call `agent.request({ origin, path, method, headers, body })`:
-   - `origin` is the rule's target; `path` is `request.url` exactly as received (path plus query). Passing the path string instead of building a URL object avoids normalization, which keeps FR-7 and FR-9 true (query strings, repeated params and encoded characters arrive byte for byte).
-   - `method` is cast to undici's type, since its type lists only standard methods.
-   - `headers` come from `buildUpstreamHeaders`.
-   - `body` is `request.raw` (the unread incoming stream) when `requestHasBody(...)`, else `null`.
-2. **Error handling** (`.catch`):
-   - If `request.raw.errored`, the client hung up mid-request. Rethrow the original error: this is not the downstream's fault, so it must not become a 502.
-   - Otherwise `mapUpstreamError(error)`. If it recognizes the error, log `upstream request failed` (route ID, error code, elapsed ms) and throw the `GatewayError`. If not, rethrow the original, which becomes a generic 500.
-3. Log `upstream responded` with the route ID, status and time to headers. The target is deliberately not logged.
-4. `buildClientHeaders(upstream.headers)`.
-5. **Bodyless responses** (HEAD, 1xx, 204, 304): `await upstream.body.dump()` to release the pooled connection, then send status and headers with no payload.
-6. Otherwise `reply.status(...).headers(...).send(upstream.body)`. Fastify pipes the stream to the client with backpressure.
-
-**Stalls after headers.** If the downstream stalls or resets after headers were sent, the status line is already with the client and cannot become a 504. Fastify destroys the client connection and logs `response terminated with an error with headers already sent`. This is the only honest behavior.
-
-**Client disconnects mid-download.** Fastify destroys the response stream on disconnect, which cancels the undici body and stops the downstream (verified with the `bulk` fake service).
+**After headers are sent, the status cannot change.** A downstream stall, a reset, the upload crossing the limit late, or the total timeout all end with Fastify destroying the client connection and logging it. There is no way to turn those into a 504.
 
 `close()` calls `agent.close()`, hooked to Fastify's `onClose` so pooled connections are released during shutdown.
+
+### `body-limit.ts`
+
+- **`declaredLength(headers)`**: the parsed `Content-Length`, or `null` when absent or unusable.
+- **`limitBody(source, maxBytes)`**: returns `{ body, exceeded() }`. It wraps the incoming request in an async generator that counts bytes and throws `BodyTooLargeError` the moment the total passes the limit. Chunks flow one at a time, so backpressure is preserved and nothing is buffered beyond the stream's small internal buffer. `Readable.from(generate(), { objectMode: false })` turns it into a byte stream, because undici's `body` option accepts a `Readable` but not a bare async iterable.
+- **`destroyOnReturn: false`** is deliberate. By default, leaving an async iteration early destroys the source stream, which for an incoming HTTP request also destroys the client's socket, so the client could never read the 413. Errors on the source (a client disconnecting mid-upload) still propagate.
 
 ### `upstream-errors.ts`
 
@@ -347,12 +426,17 @@ None caps total duration, so a large download that keeps flowing is never cut of
 
 - **Logger:** `{ level: env.LOG_LEVEL }` with a custom `req` serializer that logs only `method`, `url` **with the query string removed**, and `remoteAddress`. Query strings often hold tokens. Headers and bodies are never logged.
 - **Request ID:** `requestIdHeader: false` and `genReqId: (req) => resolveRequestId(req.headers["x-request-id"])`.
+- **`frameworkErrors: frameworkErrorHandler`:** answers errors Fastify raises before routing in the unified shape.
 - **Forwarder:** created once. An `onClose` hook calls `forwarder.close()`.
+- **Shutdown hooks:**
+  - `onSend` adds `Connection: close` to every response sent once shutdown has begun, so those connections end with their response.
+  - `preClose` sets a `closing` flag and starts a sweeper that calls `app.server.closeIdleConnections()` every 50 ms until the server's `close` event. Fastify's `close()` only drops connections that are idle at that instant. A keep-alive connection that was busy then goes idle later and would hold shutdown open until the keep-alive timeout (about 72 seconds). The header cannot help connections whose response was already streaming, since their headers are gone, so the sweeper handles those. The sweeper is `unref()`'d so it never keeps the process alive on its own.
 - **Registration order matters:**
-  1. `requestId` plugin (the error handler relies on the ID),
+  1. `requestId` plugin (the error handlers rely on the ID),
   2. `app.setErrorHandler(errorHandler)`,
   3. `rawBody` plugin (must exist before the route is registered),
-  4. `app.all("/*", createProxyHandler(routeTable, forwarder))`.
+  4. `app.setNotFoundHandler(notFoundHandler)`,
+  5. `app.all("/*", createProxyHandler(routeTable, forwarder))`.
 - Fastify's router options are left at defaults on purpose: the defaults never rewrite the path, so the matcher sees what the client sent.
 
 **Why one catch-all.** Fastify's router cannot swap its route table at runtime. Registering a single wildcard and letting our own matcher decide is what keeps hot reload possible.
@@ -362,29 +446,65 @@ None caps total duration, so a large download that keeps flowing is never cut of
 `POST /api/users/42?active=true` with a body:
 
 1. **Startup (earlier):** env and rules validated, `RouteTable` created, app built, signal handlers registered, server listening.
-2. **Socket:** Node's HTTP server parses the request line and headers. Fastify calls `genReqId`, producing a validated or generated ID. It logs `incoming request` with the query stripped.
-3. **`onRequest`:** `request-id` plugin sets the `x-request-id` response header.
+2. **Socket:** Node's HTTP server parses the request line and headers. Fastify rejects an invalid percent-encoding here (`frameworkErrorHandler` answers with a 400). Otherwise it calls `genReqId`, producing a validated or generated ID, and logs `incoming request` with the query stripped.
+3. **`onRequest`:** the `request-id` plugin sets the `x-request-id` response header.
 4. **Body:** the `*` parser leaves the stream unread.
-5. **Handler:** pathname extracted, dot segments rejected, `routeTable.match()` called, route ID logged.
-6. **Forwarder:** upstream headers built, `agent.request()` called with the raw path and `request.raw` as the body.
-7. **Failure branch:** undici error → client-abort check → `mapUpstreamError` → `GatewayError` → `errorHandler` → unified JSON (404/400/502/504), or a generic 500 for unrecognized errors.
-8. **Success branch:** status and filtered headers set, body streamed back (or dumped for HEAD/204/304).
-9. **Completion:** Fastify logs `request completed` with status and duration.
-10. **Shutdown:** `SIGTERM` → `app.close()` drains in-flight requests → `onClose` closes the undici agent. A 10 second timer is the backstop.
+5. **Handler:** pathname extracted, `findPathProblem` rejects ambiguous paths, `routeTable.match()` is called, the route ID is logged. A method the catch-all doesn't cover never gets this far and is answered by `notFoundHandler` with a 501.
+6. **Forwarder, before contacting the downstream:** the body limit is resolved. A declared `Content-Length` over it gets an immediate 413. Otherwise the body is wrapped in the byte counter, the abort controller is created, and the optional total timer starts.
+7. **Forwarder, request:** upstream headers are built and `agent.request()` is called with the raw path and query. The agent applies the connection cap and the connect, headers and idle timeouts.
+8. **Failure branch:** total timeout → 504; client left → quiet 499; body over the limit → 413; recognized undici error → 502 or 504; anything else → a logged generic 500. `errorHandler` renders each in the unified shape.
+9. **Success branch:** status and filtered headers are set, the request ID is protected from downstream overwrite, and the body stream is piped back with backpressure (or dumped for HEAD, 204, 304). If the client leaves midway, the upstream request is aborted.
+10. **Completion:** Fastify logs `request completed` with status and duration. The total timer is cleared.
+11. **Shutdown:** `SIGTERM` starts the drain. `onSend` marks later responses `Connection: close`, the sweeper drops idle connections, in-flight requests finish, `app.close()` resolves, and the `onClose` hook closes the undici agent. A timer of `SHUTDOWN_TIMEOUT_MS` is the backstop (exit code 1 if it fires).
 
-## 14. Tests: `test/unit/`
+## 14. Tests: `test/`
 
-Run with `npm test` (`node:test` through `tsx`). Only pure logic is covered.
+Run with `npm test` (unit and integration), `npm run test:unit` or `npm run test:integration`. The runner is `node:test` through `tsx`, with `--test-force-exit` and a 20 second per-test timeout. The suite currently has 138 tests and runs in about 6 seconds.
+
+### Unit tests: `test/unit/`
+
+Pure logic only, no sockets.
 
 | File | Covers |
 |---|---|
 | `matcher.test.ts` | Precedence table, same result for every rule ordering, no match, exact vs trailing slash, case sensitivity, no decoding, `*` target, single root rule |
 | `headers.test.ts` | Hop-by-hop stripping (including `Connection`-named headers), Host rewrite, XFF append and start, spoof overwrites, passthrough, `set-cookie` arrays, `requestHasBody`, `Expect` removal |
-| `upstream-errors.test.ts` | 504 and 502 mappings, cause-chain lookup, unknown → null, no leak into message |
-| `path-safety.test.ts` | Plain and encoded dot segments detected, lookalike paths allowed |
+| `upstream-errors.test.ts` | 504 and 502 mappings, cause-chain lookup, unknown → null, no leak into the message |
+| `path-safety.test.ts` | Every problem category, plus legitimate encodings that must pass |
 | `request-id.test.ts` | Valid reuse, missing/invalid/oversized/array replaced, uniqueness |
+| `body-limit.test.ts` | Under, at and over the limit, the source stream not being destroyed, `declaredLength` |
+| `route-rules.schema.test.ts` | `maxBodyBytes` optional, positive integers only |
+| `timeouts.test.ts` | Fallback to the general setting, per-phase overrides, total timeout off by default |
+| `env.test.ts` | Defaults, optional settings parsed from strings, invalid values named in the error |
 
-A useful habit: break the code on purpose (for example remove the prefix sort) and confirm the relevant test fails. A test that cannot fail proves nothing.
+### Integration tests: `test/integration/`
+
+These start the real gateway (the same `buildApp` production uses) and in-process fake downstreams on port 0, then talk to them over real sockets. `app.inject()` is not used, because client aborts and streaming only exist on real connections. Targets use `127.0.0.1`, not `localhost`, to avoid IPv4/IPv6 ambiguity.
+
+| File | Covers |
+|---|---|
+| `proxy.test.ts` | Routing, path and query fidelity, every method, JSON/binary/no-content-type/GET bodies, header rules, passthrough of downstream 404/500, HEAD/204/304 |
+| `failures.test.ts` | 504 and 502 cases with the unified shape and no leaks, stall and mid-body reset after headers, recovery afterwards |
+| `cancellation.test.ts` | A client aborting a download, an upload, or before any response stops the downstream. The downstream reports how it ended |
+| `shutdown.test.ts` | An in-flight request and an in-flight stream finish during `close()`, for both keep-alive and connection-close clients |
+| `body-limit.test.ts` | Declared and chunked bodies at and over the limit, per-route override, 413 shape, `Connection: close` |
+| `timeouts.test.ts` | Total timeout (before and after headers), idle versus flowing streams, per-phase settings |
+| `pool.test.ts` | The cap holds under a burst, a control run opens more, sequential requests reuse one connection |
+| `path-safety.test.ts` | Every rejected sequence gets a 400 and never contacts the downstream, legitimate paths arrive byte for byte, query strings are untouched |
+| `malformed-url.test.ts` | Invalid percent-encoding gets the unified 400 with a request ID and no path echo |
+| `unsupported-method.test.ts` | Unsupported methods get the unified 501 with no echo |
+
+### Helpers: `test/helpers/`
+
+`async.ts` (`withTimeout`, `deferred`, `sleep`), `upstream.ts` (recording and raw fake servers that track their sockets so `close()` cannot hang), `gateway.ts` (starts the real gateway with logs silenced and a short default timeout), and `http-client.ts` (a bare `node:http` client, because `fetch` normalizes paths and hides headers).
+
+### Habits worth keeping
+
+- **Assert on the downstream's side** for cancellation. "Did the downstream see its connection close?" is the only honest test of "the gateway stopped forwarding".
+- **`withTimeout` on every wait**, so a hang fails with a message naming what never happened.
+- **Close servers in `finally`**, so a failed assertion never leaves a server open.
+- **Break the code on purpose** and confirm the relevant test goes red. A test that cannot fail proves nothing.
+- The shutdown tests call `app.close()` directly. The signal handlers and the force-exit timer live in `server.ts` and were verified by hand.
 
 ## 15. Fake services: `scripts/fake-services/`
 
@@ -452,6 +572,27 @@ These were not in the brief but were added deliberately during hardening.
 | HEAD/204/304 body dump | `forwarder.ts` | Releases pooled connections for responses that cannot carry a body. |
 | Client-abort exclusion from 502 | `forwarder.ts` | A client hanging up is not a downstream failure. |
 
+### Changes since the original Phase 1 check
+
+Several requirements were met more fully after the milestones. This is what changed, so the tables above can be read as the original baseline.
+
+| ID | What changed |
+|---|---|
+| FR-6, FR-16 | Errors Fastify raises before our handler runs (malformed URL, unsupported method) now use the same unified shape, with a request ID and no echoed path. Previously they leaked Fastify's default body. |
+| FR-14, FR-17 | The single timeout became three phase timeouts plus an optional total-duration timeout, all configurable. `UPSTREAM_TIMEOUT_MS` stays as the default for the three phases. |
+| NFR-1 | Streaming is now backed by a configurable request body size limit (global default plus per-route override), enforced without buffering. |
+| NFR-4 | The drain window is configurable (`SHUTDOWN_TIMEOUT_MS`). A keep-alive connection that went idle after shutdown began no longer holds the server open (it previously could for about 72 seconds). |
+| NFR-5 | Automated integration tests now exercise the real gateway against fake downstreams, in addition to the unit tests. |
+| Dot segments | Broadened into a general path-safety policy (backslashes, encoded slashes, double encoding, null bytes, repeated slashes). |
+
+Additions beyond the brief, introduced in this phase:
+
+| Addition | Where | Why |
+|---|---|---|
+| Client-abort propagation | `forwarder.ts` | An abandoned request aborts the upstream request, instead of holding a downstream connection until the timeout. |
+| Connection cap per origin | `forwarder.ts`, `env.ts` | A burst can no longer open unlimited sockets to one downstream. |
+| 501 for unsupported methods | `error-handler.ts` | Fastify's default 404 leaked its own shape and echoed the method and path. |
+
 ## 17. Milestones
 
 Work was done in this order. Each milestone had acceptance criteria and was reviewed before the next began.
@@ -510,6 +651,27 @@ Work was done in this order. Each milestone had acceptance criteria and was revi
 - **Checked:** large download and upload memory behavior, slow-client backpressure and downstream cancellation, an unmatched path with a body, an aborted upload, graceful shutdown with an in-flight request, shutdown forced after the 10 second window, and a log leak review for tokens, cookies and passwords.
 - **Note:** M7 was signed off on the developer's report. The measured evidence (RSS readings, exit codes, aborted-upload log lines) was not reviewed.
 
+### Phase 1.5: Hardening after the milestones
+
+A review of the finished Phase 1 prompted a second round, driven by automated integration tests. Each item was written, tested over real sockets and signed off before the next.
+
+| # | Item | Outcome |
+|---|---|---|
+| 1 | Integration test suite | First automation of the proxy, failure, cancellation and shutdown scenarios. Exposed two real bugs, listed below. |
+| 2 | Shutdown fix | A keep-alive connection that was busy when `close()` began and went idle afterwards held the server open. Fixed with `Connection: close` on late responses and an idle-connection sweeper. |
+| 3 | Client-abort propagation | A client leaving while the downstream was still working did not cancel the upstream request. Fixed with an `AbortController` and a quiet `CLIENT_CLOSED_REQUEST` error. |
+| 4 | Request body limits | Global and per-route limits. A declared length is rejected before contacting the downstream, and chunked bodies are counted as they stream. |
+| 5 | Timeout split | Separate connect, headers and idle timeouts, plus an optional total-duration timeout. |
+| 6 | Connection cap | `UPSTREAM_MAX_CONNECTIONS` per origin, with a test proving the cap holds and sequential requests reuse one connection. |
+| 7 | Path safety | Extended from dot segments to backslashes, encoded slashes, double encoding, null bytes and repeated slashes. |
+| 8 | Configurable shutdown limit | `SHUTDOWN_TIMEOUT_MS`, to be kept shorter than Docker's `stop_grace_period`. Verified by hand: exit code 1 after the shortened window. |
+| 9 | Framework-level leaks | Malformed percent-encoding and unsupported methods now get the unified shape instead of Fastify's defaults. |
+
+Two bugs found by the tests that manual testing had missed:
+
+- **The keep-alive shutdown hang.** The manual shutdown checks used curl, which hangs up after one request, so they never exercised a pooled connection.
+- **Aborted requests staying alive.** The 10 second suite time hid it in plain sight: cleanup was waiting for the upstream timeout.
+
 ### After the milestones
 
 | Item | Status |
@@ -522,16 +684,24 @@ Work was done in this order. Each milestone had acceptance criteria and was revi
 
 ## 18. Known limitations and carry-forward notes
 
-- **No request body size limit.** Uploads are streamed and unbounded. A cap will eventually be wanted.
-- **No total-duration timeout.** A slow-drip downstream can hold a connection open.
-- **Exotic HTTP methods** (WebDAV) never reach the handler, since `app.all` registers the standard set.
+- **Large oversized uploads may be reset instead of answered with a 413** on slower networks. It was verified only on loopback (a 50 MB upload got a clean 413). A fix would drain a bounded amount before closing.
+- **`Expect: 100-continue` clients upload before getting a 413.** Node answers `100 Continue` before our handler runs. Rejecting earlier needs a custom `checkContinue` handler.
+- **After headers are sent, the status cannot change.** A stall, reset, late body-limit breach or total timeout can only cut the connection and log it.
+- **Timeouts are global.** Per-route overrides don't exist. The connect timeout lives on the shared Agent, so per-route connect timeouts would need separate Agents. The connect timeout has no integration test of its own.
+- **No tuning for stale keep-alive sockets.** A downstream closing an idle connection just as it is reused could produce an occasional 502. undici guards against it when the downstream announces its keep-alive timeout, but it is untested here.
+- **`%2f` and `//` are rejected.** There is no per-route opt-in for a service that legitimately needs them.
+- **Exotic HTTP methods (WebDAV) get a 501.** Actually proxying them is a separate decision.
+- **No trusted-proxy policy.** `X-Forwarded-Proto` is always overwritten with what the gateway saw (`http`), and `X-Forwarded-For` appends the connecting address. Both are right with the gateway at the edge and wrong behind a TLS terminator. A `TRUSTED_PROXIES` setting tied to Fastify's `trustProxy` is needed once something sits in front, and the forwarder would then append the socket's actual peer address instead of `request.ip`.
+- **`X-Forwarded-For`:** earlier entries come from the client and can be forged. Downstream services trust only the last.
+- **HTTP/1.1 only.** Trailers are not forwarded and HTTP/2 concerns (such as `TE: trailers`) don't apply.
 - **No TLS.** Terminate it in front of the gateway.
-- **`X-Forwarded-For`** earlier entries are client-controlled. Downstream services trust only the last.
-- **Integration tests** are not automated. The scenarios were verified manually with the fake services.
+- **Test files are not type-checked** (`tsconfig.json` covers `src` only).
 - **Error logs include the cause chain**, which can contain downstream addresses. Logs are operator-only.
 
 ## 19. What comes next
 
-**Docker (planned layout):** one infrastructure repo with `api-gateway/` and other services, a shared `backend-network` bridge network, only the gateway publishing a port (bound to `127.0.0.1` for local use), Compose profiles for infrastructure pieces, `routes.json` mounted read-only, `node dist/server.js` in exec form so SIGTERM arrives, and `stop_grace_period` around 15s (longer than the 10s drain timeout). A health endpoint belongs on a separate internal listener, never on the public port, so it cannot shadow a downstream route.
+**Docker (planned layout):** one infrastructure repo with `api-gateway/` and the other services, a shared `backend-network` bridge network, only the gateway publishing a port (bound to `127.0.0.1` for local use), Compose profiles for infrastructure pieces, `routes.json` mounted read-only, and `node dist/server.js` in exec form so SIGTERM arrives. Set `stop_grace_period` a few seconds **longer** than `SHUTDOWN_TIMEOUT_MS` (for example 15s against the default 10s), otherwise Docker sends SIGKILL at the moment the gateway's own timer fires. A health endpoint belongs on a separate internal listener, never on the public port, so it cannot shadow a downstream route.
 
-**Phase 2:** hot reload of route rules by calling `routeTable.replace()` with rules validated by `loadRouteRules()`.
+**Trusted proxies:** once something sits in front of the gateway, add `TRUSTED_PROXIES` (see section 18).
+
+**Phase 2:** hot reload of route rules by calling `routeTable.replace()` with rules validated by `loadRouteRules()`. The integration test helpers make it testable end to end.
